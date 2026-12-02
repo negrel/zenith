@@ -13,15 +13,82 @@ pub fn Metric(M: type) type {
         pub const Sample = M.Sample;
 
         // Start / resume recording of metrics.
-        pub fn start(self: Metric) void {
+        pub fn start(self: *Metric) void {
             self.inner.start();
         }
 
         // Stop / pause recording of metrics.
-        pub fn stop(self: Metric) void {
+        pub fn stop(self: *Metric) void {
             self.inner.stop();
         }
     };
+}
+
+/// A group of metrics.
+pub fn Group(Metrics: type) type {
+    const ti = @typeInfo(Metrics).@"struct";
+
+    return struct {
+        started: bool = false,
+        metrics: Metrics = .{},
+
+        const Self = @This();
+
+        pub fn start(self: *Self) void {
+            if (self.started) return;
+            self.started = true;
+            inline for (ti.field_names) |f_name|
+                @field(self.metrics, f_name).start();
+        }
+
+        pub fn stop(self: *Self) void {
+            if (!self.started) return;
+            self.started = false;
+            inline for (ti.field_names) |f_name|
+                @field(self.metrics, f_name).stop();
+        }
+    };
+}
+
+test Group {
+    const clock = @import("./clock.zig");
+
+    const static_clock1 = clock.static(&.{
+        .fromNanoseconds(1), // start
+        // sleep 3ns
+        .fromNanoseconds(4), // stop
+        // sleep 10ns
+        .fromNanoseconds(14), // start
+        .fromNanoseconds(17), // stop
+    });
+    const static_clock2 = clock.static(&.{
+        .fromNanoseconds(0), // start
+        // sleep 1ns
+        .fromNanoseconds(1), // stop
+        // sleep 10ns
+        .fromNanoseconds(11), // start
+        .fromNanoseconds(17), // stop
+    });
+
+    const G = Group(struct {
+        time1: Time(static_clock1) = .{},
+        time2: Time(static_clock2) = .{},
+    });
+
+    var group: G = .{};
+    group.start();
+    group.start(); // ignored
+    group.stop();
+    group.stop(); // ignored
+
+    try std.testing.expectEqual(3, group.metrics.time1.sample.toNanoseconds());
+    try std.testing.expectEqual(1, group.metrics.time2.sample.toNanoseconds());
+
+    group.start();
+    group.stop();
+
+    try std.testing.expectEqual(6, group.metrics.time1.sample.toNanoseconds());
+    try std.testing.expectEqual(7, group.metrics.time2.sample.toNanoseconds());
 }
 
 /// High precision time metric.
