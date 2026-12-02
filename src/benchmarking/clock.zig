@@ -65,10 +65,12 @@ pub const awake = struct {
 pub fn static(timestamps: []const std.Io.Timestamp) type {
     return struct {
         pub var static_precision: std.Io.Duration = undefined;
-        var count: usize = 0;
+        pub var count: usize = 0;
 
         pub fn now() std.Io.Timestamp {
-            const ts = timestamps[count];
+            // Modulo is needed since count is a static variables and multiple
+            // tests may use the same static clock.
+            const ts = timestamps[count % timestamps.len];
             count += 1;
             return ts;
         }
