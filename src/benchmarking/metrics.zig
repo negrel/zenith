@@ -1,5 +1,9 @@
 const std = @import("std");
 
+test {
+    std.testing.refAllDecls(@This());
+}
+
 /// A comptime interface to a performance metric.
 pub fn Metric(M: type) type {
     return struct {
@@ -197,11 +201,12 @@ pub const LinuxPerf = struct {
     }
 };
 
-/// Allocation metrics for benchmarks.
+/// A std.mem.Allocator implementation that collect metrics about allocation.
 pub const Alloc = struct {
-    started: bool = false,
+    backing_allocator: std.mem.Allocator = std.testing.allocator,
     sample: Sample = .zero,
 
+    const Self = @This();
     pub const Sample = struct {
         pub const zero: Sample = .{
             .count = 0,
@@ -212,17 +217,241 @@ pub const Alloc = struct {
         bytes: usize,
     };
 
-    pub fn start(self: *Alloc) void {
-        self.started = true;
+    pub fn start(_: *Self) void {}
+    pub fn stop(_: *Self) void {}
+
+    pub fn allocator(self: *Self) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = &alloc,
+                .free = &free,
+                .remap = &remap,
+                .resize = &resize,
+            },
+        };
     }
 
-    pub fn stop(self: *Alloc) void {
-        self.started = false;
+    fn reportAlloc(self: *Self, allocated: usize) void {
+        self.sample.count += @intFromBool(allocated > 0);
+        self.sample.bytes += allocated;
     }
 
-    pub fn reportAlloc(self: *Alloc, bytes: usize) void {
-        if (!self.started) return;
-        self.sample.count += 1;
-        self.sample.bytes += bytes;
+    fn alloc(
+        ptr: *anyopaque,
+        len: usize,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const alloc_ptr = self.backing_allocator.rawAlloc(
+            len,
+            alignment,
+            ret_addr,
+        );
+        if (alloc_ptr) |_| {
+            self.reportAlloc(len);
+        }
+        return alloc_ptr;
+    }
+
+    test alloc {
+        var buffer: [4096]u8 = undefined;
+        var buf_alloc: std.heap.FixedBufferAllocator = .init(buffer[0..]);
+
+        var metric = Alloc{
+            .backing_allocator = buf_alloc.allocator(),
+        };
+        const gpa = metric.allocator();
+
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        gpa.destroy(try gpa.create(struct {}));
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        gpa.destroy(try gpa.create(bool));
+        try std.testing.expectEqual(1, metric.sample.count);
+        try std.testing.expectEqual(@sizeOf(bool), metric.sample.bytes);
+
+        gpa.destroy(try gpa.create(bool));
+        try std.testing.expectEqual(2, metric.sample.count);
+        try std.testing.expectEqual(2 * @sizeOf(bool), metric.sample.bytes);
+
+        gpa.destroy(try gpa.create(u64));
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(
+            2 * @sizeOf(bool) + @sizeOf(u64),
+            metric.sample.bytes,
+        );
+    }
+
+    fn free(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.backing_allocator.vtable.free(
+            self.backing_allocator.ptr,
+            memory,
+            alignment,
+            ret_addr,
+        );
+    }
+
+    test free {
+        var buffer: [4096]u8 = undefined;
+        // Resize always succeed when resized pointer is the last allocated.
+        var buf_alloc: std.heap.FixedBufferAllocator = .init(buffer[0..]);
+
+        var metric: Alloc = .{
+            .backing_allocator = buf_alloc.allocator(),
+        };
+        const gpa = metric.allocator();
+
+        const slice = try buf_alloc.allocator().alloc(u8, 1);
+
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        gpa.free(slice);
+
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+    }
+
+    fn resize(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const resized = self.backing_allocator.rawResize(
+            memory,
+            alignment,
+            new_len,
+            ret_addr,
+        );
+        if (resized)
+            self.reportAlloc(new_len -| memory.len);
+        return resized;
+    }
+
+    test resize {
+        var buffer: [4096]u8 = undefined;
+        // Resize always succeed when resized pointer is the last allocated.
+        var buf_alloc: std.heap.FixedBufferAllocator = .init(buffer[0..]);
+
+        var metric: Alloc = .{
+            .backing_allocator = buf_alloc.allocator(),
+        };
+        const gpa = metric.allocator();
+
+        var slice = try buf_alloc.allocator().alloc(u8, 1);
+
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        try std.testing.expect(gpa.resize(slice, 1));
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        try std.testing.expect(gpa.resize(slice, 2));
+        slice.len = 2;
+        try std.testing.expectEqual(1, metric.sample.count);
+        try std.testing.expectEqual(1, metric.sample.bytes);
+
+        try std.testing.expect(gpa.resize(slice, 4));
+        slice.len = 4;
+        try std.testing.expectEqual(2, metric.sample.count);
+        try std.testing.expectEqual(3, metric.sample.bytes);
+
+        try std.testing.expect(gpa.resize(slice, 8));
+        slice.len = 8;
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+
+        try std.testing.expect(gpa.resize(slice, 4));
+        slice.len = 4;
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+
+        try std.testing.expect(gpa.resize(slice, 0));
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+
+        try std.testing.expect(!gpa.resize(slice, 2 * buffer.len));
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+    }
+
+    fn remap(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+
+        const delta = new_len -| memory.len;
+        const remap_ptr = self.backing_allocator.rawRemap(
+            memory,
+            alignment,
+            new_len,
+            ret_addr,
+        );
+        if (remap_ptr != null)
+            self.reportAlloc(delta);
+        return remap_ptr;
+    }
+
+    test remap {
+        var buffer: [4096]u8 = undefined;
+        // Remap always succeed when resized pointer is the last allocated.
+        var buf_alloc: std.heap.FixedBufferAllocator = .init(buffer[0..]);
+
+        var metric: Alloc = .{
+            .backing_allocator = buf_alloc.allocator(),
+        };
+        const gpa = metric.allocator();
+
+        var slice = try buf_alloc.allocator().alloc(u8, 1);
+
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        slice = gpa.remap(slice, 1).?;
+        try std.testing.expectEqual(0, metric.sample.count);
+        try std.testing.expectEqual(0, metric.sample.bytes);
+
+        slice = gpa.remap(slice, 2).?;
+        try std.testing.expectEqual(1, metric.sample.count);
+        try std.testing.expectEqual(1, metric.sample.bytes);
+
+        slice = gpa.remap(slice, 4).?;
+        try std.testing.expectEqual(2, metric.sample.count);
+        try std.testing.expectEqual(3, metric.sample.bytes);
+
+        slice = gpa.remap(slice, 8).?;
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+
+        slice = gpa.remap(slice, 4).?;
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+
+        try std.testing.expectEqual(null, gpa.remap(slice, 2 * buffer.len));
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
+
+        slice = gpa.remap(slice, 0).?;
+        try std.testing.expectEqual(3, metric.sample.count);
+        try std.testing.expectEqual(7, metric.sample.bytes);
     }
 };
