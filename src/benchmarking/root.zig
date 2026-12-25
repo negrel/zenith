@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 
+pub const stats = @import("./stats.zig");
+
 test {
     testing.refAllDecls(@This());
     _ = clock;
@@ -64,95 +66,49 @@ const clock = struct {
     }
 };
 
-const Instrument = struct {
-    start: Io.Timestamp = undefined,
-
-    pub fn startMeasurement(
-        self: *Instrument,
-        io: Io,
-        c: Io.Clock,
-    ) void {
-        self.start = c.now(io);
-    }
-
-    pub fn stopMeasurement(
-        self: *const Instrument,
-        io: Io,
-        c: Io.Clock,
-        iter: usize,
-    ) Measurement {
-        return .{
-            .duration = self.start.untilNow(io, c),
-            .iter = iter,
-        };
-    }
-};
-
-/// A set of measured values.
-pub const Measurement = struct {
-    duration: Io.Duration,
-    iter: usize,
-};
-
 /// Private benchmarking handle.
 const Handle = struct {
     io: Io,
     clock: Io.Clock = .awake,
-    instrument: Instrument = .{},
-    measurements: *std.MultiArrayList(Measurement),
-
+    sample_start: Io.Timestamp = undefined,
     iter: usize = 0,
-    iter_target: usize = 0,
 
-    /// Returns whether the benchmark should run another iteration.
-    pub inline fn loop(self: *Handle) bool {
-        // Fast path is inlined.
-        if (self.iter < self.iter_target) {
-            self.iter += 1;
-            return true;
-        }
+    fn loop(self: *Handle) bool {
+        // Reset timer no matter the outcome as benchmark may want continue to
+        // collect sample.
+        defer self.resetTimer();
 
-        return self.loopSlowPath();
-    }
-
-    fn loopSlowPath(self: *Handle) bool {
-        std.debug.assert(self.iter == self.iter_target);
-
-        var goal = clock.getOrEstimatePrecision(self.io, self.clock);
-        goal.nanoseconds *= 100;
-
-        // Collect measurement.
         var duration: Io.Duration = .zero;
-        if (self.iter_target > 0) {
-            const measurement = self.instrument.stopMeasurement(
-                self.io,
-                self.clock,
-                self.iter,
-            );
-            duration = measurement.duration;
-            self.measurements.set(self.measurements.len - 1, measurement);
-        } else {
-            std.debug.assert(self.measurements.len == 0);
-            std.debug.assert(self.measurements.capacity > 0);
-            _ = self.measurements.addOneAssumeCapacity();
-        }
+        if (self.iter > 0)
+            duration = self.sample_start.untilNow(self.io, self.clock);
 
-        if (duration.nanoseconds >= goal.nanoseconds) {
-            if (self.measurements.len == self.measurements.capacity)
-                return false;
-            _ = self.measurements.addOneAssumeCapacity();
-        } else {
-            self.iter_target = predictTargetIter(goal, self.iter, duration);
-        }
-
-        self.instrument.startMeasurement(self.io, self.clock);
-        self.iter = 1;
+        if (duration.nanoseconds >= self.goal().nanoseconds)
+            return false
+        else
+            self.iter = predictTargetIter(self.goal(), self.iter, duration);
 
         return true;
     }
 
+    fn resetTimer(self: *Handle) void {
+        self.sample_start = self.clock.now(self.io);
+    }
+
+    fn goal(self: *const Handle) Io.Duration {
+        var dur = clock.getOrEstimatePrecision(self.io, self.clock);
+        // Target at least 100 clock ticks to keep measurement error below 1%.
+        dur.nanoseconds *= 100;
+        return dur;
+    }
+
+    fn elapsed(self: *Handle) ?Io.Duration {
+        const dur = self.sample_start.untilNow(self.io, self.clock);
+        if (dur.nanoseconds >= self.goal().nanoseconds) return dur;
+        return null;
+    }
+
     fn predictTargetIter(
-        goal: Io.Duration,
+        g: Io.Duration,
         iter: usize,
         iter_dur: Io.Duration,
     ) usize {
@@ -162,7 +118,7 @@ const Handle = struct {
         // Estimate number of iterations needed: iter_dur / (iter * goal)
         // We multiply first to reduce rounding error of integer arithmetic.
         var n: usize = @divCeil(
-            @as(usize, @intCast(goal.nanoseconds)) * iter,
+            @as(usize, @intCast(g.nanoseconds)) * iter,
             @as(usize, @intCast(iter_dur.nanoseconds)),
         );
 
@@ -182,26 +138,64 @@ const Handle = struct {
     }
 };
 
-/// Benchmarking handle.
+/// Handle passed to benchmarked functions.
+///
+/// ```zig
+/// fn bench(b: B) void {
+///     // Setup benchmark...
+///     while (b.sample()) { // outer / sample loop
+///         // Setup sample...
+///         for (0..b.iter()) |_| { // inner / iter loop
+///             // code to measure...
+///         }
+///         // Register sample metrics.
+///         // Cleanup sample...
+///     }
+///     // Clean up benchmark...
+/// }
+/// ```
 pub const B = struct {
     private: *anyopaque,
 
+    /// Returns whether sample loop should continue.
     pub inline fn loop(self: B) bool {
         const handle: *Handle = @ptrCast(@alignCast(self.private));
         return handle.loop();
     }
+
+    /// Returns number of iterations that must be performed within the sample
+    /// loop.
+    pub inline fn iter(self: B) usize {
+        const handle: *Handle = @ptrCast(@alignCast(self.private));
+        return handle.iter;
+    }
+
+    /// Reset current sample timer.
+    ///
+    /// This function should only be called from the outer loop.
+    pub inline fn resetTimer(self: B) void {
+        const handle: *Handle = @ptrCast(@alignCast(self.private));
+        return handle.resetTimer();
+    }
+
+    /// Return elapsed time since start of sample if inner loop was long
+    /// enough.
+    ///
+    /// This function should only be called from the outer loop.
+    pub inline fn elapsed(self: B) ?Io.Duration {
+        const handle: *Handle = @ptrCast(@alignCast(self.private));
+        return handle.elapsed();
+    }
 };
 
-pub const RunOptions = struct {
-    /// Pre-allocated list of measurement.
-    measurements: *std.MultiArrayList(Measurement),
-};
-
-pub fn run(io: Io, func: fn (b: B) void, options: RunOptions) void {
-    var handle: Handle = .{ .io = io, .measurements = options.measurements };
+/// Run benchmark function with an initialized benchmark handle.
+pub fn run(
+    io: Io,
+    ctx: anytype,
+    func: fn (ctx: @TypeOf(ctx), b: B) void,
+) void {
+    var handle: Handle = .{ .io = io };
     const b: B = .{ .private = @ptrCast(@alignCast(&handle)) };
-    @call(.never_inline, func, .{b});
-    std.debug.assert(handle.iter_target > 0); // b.loop() not called.
-    std.debug.assert(options.measurements.len == options.measurements.capacity); 
+    @call(.never_inline, func, .{ ctx, b });
+    std.debug.assert(handle.iter > 0); // b.loop() not called.
 }
-
