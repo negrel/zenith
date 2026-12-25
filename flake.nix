@@ -22,9 +22,13 @@
           lib = pkgs.lib;
         in
         {
+          formatter = nixpkgs.legacyPackages.x86_64-linux.nixfmt-tree;
           devShells = {
             default = pkgs.mkShell {
-              buildInputs = with pkgs; [ zig ];
+              buildInputs = with pkgs; [
+                zig
+                zls
+              ];
             };
           };
         }
