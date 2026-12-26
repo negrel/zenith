@@ -3,6 +3,7 @@ const Io = std.Io;
 const testing = std.testing;
 
 pub const stats = @import("./stats.zig");
+pub const optim = @import("./optim.zig");
 
 test {
     testing.refAllDecls(@This());
@@ -196,6 +197,6 @@ pub fn run(
 ) void {
     var handle: Handle = .{ .io = io };
     const b: B = .{ .private = @ptrCast(@alignCast(&handle)) };
-    @call(.never_inline, func, .{ ctx, b });
+    optim.call(.never_inline, func, .{ ctx, b });
     std.debug.assert(handle.iter > 0); // b.loop() not called.
 }

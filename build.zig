@@ -7,12 +7,57 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run tests");
 
-    const mod = b.addModule("zenith", .{
+    const noop = b.addLibrary(.{
+        .linkage = .static,
+        .name = "noop",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .root_source_file = b.path("src/noop/root.zig"),
+        }),
+    });
+    noop.lto = .none; // Prevent link time optimization of noop function.
+    b.installArtifact(noop);
+
+    const mod = b.addModule("benchmarking", .{
         .target = target,
         .optimize = optimize,
         .root_source_file = b.path("src/benchmarking/root.zig"),
     });
+    mod.linkLibrary(noop);
     addTests(b, test_step, mod);
+    addAsmTest(b, test_step);
+}
+
+fn addAsmTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+) void {
+    const fixture = b.addObject(.{
+        .name = "optim_asm_fixture",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .x86_64,
+                .os_tag = .linux,
+            }),
+            .optimize = .ReleaseFast,
+            .root_source_file = b.path("src/benchmarking/optim_asm_fixture.zig"),
+        }),
+    });
+
+    const checker = b.addExecutable(.{
+        .name = "optim_asm_check",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .root_source_file = b.path("src/benchmarking/optim_asm_check.zig"),
+        }),
+    });
+
+    const run = b.addRunArtifact(checker);
+    run.addFileArg(fixture.getEmittedAsm());
+    run.has_side_effects = true;
+    test_step.dependOn(&run.step);
 }
 
 fn addTests(
